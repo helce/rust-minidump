@@ -66,7 +66,7 @@ where
     if frame.is_none() {
         frame = get_caller_by_stacks(ctx, args).await;
     }
-    let mut frame = frame?;
+    let frame = frame?;
 
     // if the instruction is within the first ~page of memory, it's basically
     // null, and we can assume unwinding is complete.
