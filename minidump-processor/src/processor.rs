@@ -14,7 +14,7 @@ use minidump_unwind::{
 };
 
 use crate::op_analysis::MemoryAddressInfo;
-use crate::process_state::{LinuxStandardBase, ProcessState};
+use crate::process_state::{CrashpadInfo, LinuxStandardBase, ProcessState};
 use crate::{
     arg_recovery, evil, AdjustedAddress, CrashInconsistency, LinuxProcLimits, LinuxProcStatus,
 };
@@ -453,8 +453,8 @@ where
     let mut exception_details = info.get_exception_details();
 
     if let Some(details) = &mut exception_details {
-        info.check_for_bitflips(details);
         info.check_for_guard_pages(details);
+        info.check_for_bitflips(details);
         info.check_for_crash_inconsistencies(details);
     }
     info.into_process_state(dump, symbol_provider, exception_details)
@@ -473,6 +473,7 @@ struct MinidumpInfo<'a> {
     system_info: SystemInfo,
     mac_crash_info: Option<Vec<RawMacCrashInfo>>,
     mac_boot_args: Option<MinidumpMacBootargs>,
+    crashpad_info: Option<CrashpadInfo>,
     misc_info: Option<MinidumpMiscInfo>,
     dump_thread_id: Option<u32>,
     requesting_thread_id: Option<u32>,
@@ -570,6 +571,11 @@ impl<'a> MinidumpInfo<'a> {
 
         let mac_boot_args = dump.get_stream::<MinidumpMacBootargs>().ok();
 
+        let crashpad_info = dump
+            .get_stream::<MinidumpCrashpadInfo>()
+            .ok()
+            .map(CrashpadInfo::from);
+
         let misc_info = dump.get_stream::<MinidumpMiscInfo>().ok();
         // If Breakpad info exists in dump, get dump and requesting thread ids.
         let breakpad_info = dump.get_stream::<MinidumpBreakpadInfo>();
@@ -612,6 +618,7 @@ impl<'a> MinidumpInfo<'a> {
             system_info,
             mac_crash_info,
             mac_boot_args,
+            crashpad_info,
             misc_info,
             dump_thread_id,
             requesting_thread_id,
@@ -648,7 +655,6 @@ impl<'a> MinidumpInfo<'a> {
         let context = exception.context(&self.dump_system_info, self.misc_info.as_ref());
 
         let mut exception_info: Option<crate::ExceptionInfo> = None;
-        let mut instruction_registers: BTreeSet<&'static str> = Default::default();
 
         // If we have a context, we can attempt to analyze the crashing thread's instructions
         if let Some(context) = context.as_ref() {
@@ -688,7 +694,6 @@ impl<'a> MinidumpInfo<'a> {
                             .map(|addr| AdjustedAddress::NonCanonical(addr.into()))
                         });
 
-                    instruction_registers.clone_from(&op_analysis.registers);
                     exception_info = Some(crate::ExceptionInfo::with_op_analysis(
                         reason,
                         address.into(),
@@ -705,11 +710,7 @@ impl<'a> MinidumpInfo<'a> {
         let info =
             exception_info.unwrap_or_else(|| crate::ExceptionInfo::new(reason, address.into()));
 
-        Some(ExceptionDetails {
-            info,
-            context,
-            instruction_registers,
-        })
+        Some(ExceptionDetails { info, context })
     }
 
     /// Check for bit-flips of the exception address/instruction.
@@ -734,6 +735,13 @@ impl<'a> MinidumpInfo<'a> {
 
         use bitflip::BitRange;
         use memory_operation::MemoryOperation;
+
+        // The odds of hitting a guard page rather than unmapped memory after a bitflip are
+        // exceedingly low!
+        if info.fault_in_guard_page {
+            return;
+        }
+
         let bit_flip_address = match &info.adjusted_address {
             // Use the non canonical address if present.
             Some(AdjustedAddress::NonCanonical(v)) => Some((v.0, BitRange::Amd64NonCanonical)),
@@ -753,9 +761,9 @@ impl<'a> MinidumpInfo<'a> {
             let memory_op = MemoryOperation::from_crash_reason(&info.reason);
             let access = info.memory_access_list.as_ref().and_then(|list| {
                 list.iter().find(|access| {
-                    let size = access.size.unwrap_or_default();
+                    let size = access.size.unwrap_or(1);
                     let base = access.address_info.address;
-                    (base..base.saturating_add(size as u64)).contains(&info.address.0)
+                    (base..base.saturating_add(size as u64)).contains(&address)
                 })
             });
 
@@ -769,85 +777,27 @@ impl<'a> MinidumpInfo<'a> {
 
             info.possible_bit_flips = bitflip::try_bit_flips(
                 access_address,
-                None,
+                access.and_then(|a| a.operand),
                 bit_range,
                 exception_details.context.as_deref(),
                 &self.memory_info,
                 memory_op,
                 memory_access_size,
             );
-
-            // If we have an exception context, we can check the registers involved in the
-            // crashing instruction.
-            if let Some(context) = exception_details.context.as_deref() {
-                for reg in &exception_details.instruction_registers {
-                    if let Some(address) = context.get_register(reg) {
-                        info.possible_bit_flips.extend(bitflip::try_bit_flips(
-                            address,
-                            Some(reg),
-                            bit_range,
-                            Some(context),
-                            &self.memory_info,
-                            // We assume that a register that is causing a crash due to a flipped
-                            // bit has the same memory operation as the crash (i.e. we assume that
-                            // the base address, possibly combined with some offset, is still in
-                            // the same memory region).
-                            memory_op,
-                            memory_access_size,
-                        ));
-                    }
-                }
-            }
         }
     }
 
-    /// Check whether memory accesses are accessing likely guard pages.
+    /// Check whether the crashing address and the memory accesses of the crashing instruction
+    /// are accessing likely guard pages.
     pub fn check_for_guard_pages(&self, exception_details: &mut ExceptionDetails<'a>) {
-        const GUARD_MEMORY_MAX_SIZE: u64 = 2 << 14;
+        let info = &mut exception_details.info;
 
-        if let Some(access_list) = &mut exception_details.info.memory_access_list {
+        info.fault_in_guard_page = is_likely_guard_page(info.address.0, &self.memory_info);
+
+        if let Some(access_list) = &mut info.memory_access_list {
             for access in &mut access_list.accesses {
-                let Some(info) = self
-                    .memory_info
-                    .memory_info_at_address(access.address_info.address)
-                else {
-                    continue;
-                };
-                let Some(range) = info.memory_range() else {
-                    continue;
-                };
-
-                fn is_accessible(range: &UnifiedMemoryInfo) -> bool {
-                    range.is_readable() || range.is_writable() || range.is_executable()
-                }
-
-                let is_adjacent_to_accessible_memory = || {
-                    for region in self.memory_info.by_addr() {
-                        let Some(other_range) = region.memory_range() else {
-                            continue;
-                        };
-                        if other_range.end + 1 == range.start && is_accessible(&region) {
-                            return true;
-                        }
-                        if range.end + 1 == other_range.start {
-                            // At this point we won't encounter any other relevant regions as we're
-                            // iterating by address, so return.
-                            return is_accessible(&region);
-                        }
-                    }
-                    false
-                };
-
-                // As a heuristic, we consider any mapped memory to be a guard page if it:
-                // * has no permissions,
-                // * is less than `GUARD_MEMORY_MAX_SIZE`, and
-                // * is adjacent to a region with permissions.
-                if !is_accessible(&info)
-                    && range.end - range.start < GUARD_MEMORY_MAX_SIZE
-                    && is_adjacent_to_accessible_memory()
-                {
-                    access.address_info.is_likely_guard_page = true;
-                }
+                access.address_info.is_likely_guard_page =
+                    is_likely_guard_page(access.address_info.address, &self.memory_info);
             }
         }
     }
@@ -1133,6 +1083,7 @@ impl<'a> MinidumpInfo<'a> {
             linux_proc_limits: self.linux_proc_limits,
             mac_crash_info: self.mac_crash_info,
             mac_boot_args: self.mac_boot_args,
+            crashpad_info: self.crashpad_info,
             threads,
             modules: self.modules,
             unloaded_modules: self.unloaded_modules,
@@ -1244,6 +1195,7 @@ impl crate::ExceptionInfo {
         Self {
             reason,
             address,
+            fault_in_guard_page: false,
             adjusted_address: None,
             instruction_str: None,
             instruction_properties: None,
@@ -1263,6 +1215,7 @@ impl crate::ExceptionInfo {
         Self {
             reason,
             address,
+            fault_in_guard_page: false,
             adjusted_address,
             instruction_str: Some(op_analysis.instruction_str),
             instruction_properties: Some(op_analysis.instruction_properties),
@@ -1277,7 +1230,6 @@ impl crate::ExceptionInfo {
 struct ExceptionDetails<'a> {
     info: crate::ExceptionInfo,
     context: Option<std::borrow::Cow<'a, MinidumpContext>>,
-    instruction_registers: BTreeSet<&'static str>,
 }
 
 /// If a non-canonical access caused a crash, return the real address
@@ -1416,6 +1368,44 @@ fn try_detect_null_pointer_in_disguise(
     None
 }
 
+const GUARD_MEMORY_MAX_SIZE: u64 = 2 << 14;
+
+/// Heuristically determine whether `address` falls in a guard page.
+///
+/// We consider any mapped memory to be a guard page if it:
+/// * has no permissions,
+/// * is less than `GUARD_MEMORY_MAX_SIZE`, and
+/// * is adjacent to a region with permissions.
+fn is_likely_guard_page(address: u64, memory_info: &UnifiedMemoryInfoList) -> bool {
+    let Some(info) = memory_info.memory_info_at_address(address) else {
+        return false;
+    };
+    let Some(range) = info.memory_range() else {
+        return false;
+    };
+
+    let is_adjacent_to_accessible_memory = || {
+        for region in memory_info.by_addr() {
+            let Some(other_range) = region.memory_range() else {
+                continue;
+            };
+            if other_range.end + 1 == range.start && region.is_accessible() {
+                return true;
+            }
+            if range.end + 1 == other_range.start {
+                // At this point we won't encounter any other relevant regions as we're
+                // iterating by address, so return.
+                return region.is_accessible();
+            }
+        }
+        false
+    };
+
+    !info.is_accessible()
+        && range.end - range.start < GUARD_MEMORY_MAX_SIZE
+        && is_adjacent_to_accessible_memory()
+}
+
 pub mod memory_operation {
     use super::*;
 
@@ -1452,26 +1442,27 @@ pub mod memory_operation {
             }
         }
 
-        /// Return whether this memory operation is possibily allowed in the given memory region.
-        /// If operation is `Undetermined`, this method returns true.
-        pub fn is_possibly_allowed_for(&self, memory_info: &UnifiedMemoryInfo) -> bool {
-            match self {
-                Self::Undetermined => true,
+        /// Return whether this memory operation is allowed in the given memory region, or `None`
+        /// if the operation could not be determined.
+        pub fn allowed_for(&self, memory_info: &UnifiedMemoryInfo) -> Option<bool> {
+            Some(match self {
+                Self::Undetermined => return None,
                 Self::Read => memory_info.is_readable(),
                 Self::Write => memory_info.is_writable(),
                 Self::Execute => memory_info.is_executable(),
-            }
+            })
+        }
+
+        /// Return whether this memory operation is possibily allowed in the given memory region.
+        /// If operation is `Undetermined`, this method returns true.
+        pub fn is_possibly_allowed_for(&self, memory_info: &UnifiedMemoryInfo) -> bool {
+            self.allowed_for(memory_info).unwrap_or(true)
         }
 
         /// Return whether this memory operation is definitely allowed in the given memory region.
         /// If operation is `Undetermined`, this method returns false.
         pub fn is_allowed_for(&self, memory_info: &UnifiedMemoryInfo) -> bool {
-            match self {
-                Self::Undetermined => false,
-                Self::Read => memory_info.is_readable(),
-                Self::Write => memory_info.is_writable(),
-                Self::Execute => memory_info.is_executable(),
-            }
+            self.allowed_for(memory_info).unwrap_or(false)
         }
     }
 }
@@ -1480,7 +1471,9 @@ pub mod memory_operation {
 mod bitflip {
     use super::*;
     use crate::memory_operation::MemoryOperation;
-    use crate::PossibleBitFlip;
+    use crate::op_analysis::AddressOperand;
+    use crate::process_state::{FlipSource, RegisterRole};
+    use crate::{BitFlipHeuristics, PossibleBitFlip};
 
     /// The bit range over which to check bit flips.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1500,14 +1493,58 @@ mod bitflip {
         }
     }
 
-    /// Try to determine whether an address was the result of a flipped bit.
+    fn is_accessible(
+        address: u64,
+        memory_operation: MemoryOperation,
+        memory_info: &UnifiedMemoryInfoList,
+    ) -> bool {
+        memory_info
+            .memory_info_at_address(address)
+            .is_some_and(|mi| memory_operation.is_possibly_allowed_for(&mi))
+    }
+
+    /// The values the faulting `address` was computed from: the address itself, and the registers
+    /// of `operand` whose values are known from `context`.
+    fn flip_sources(
+        address: u64,
+        operand: Option<AddressOperand>,
+        context: Option<&MinidumpContext>,
+    ) -> Vec<FlipSource> {
+        let registers = operand.map_or([None, None], |operand| {
+            let scale = operand.scale;
+            match (operand.base, operand.index) {
+                // e.g. `[rax + rax * 2]`: a single register, contributing to both terms.
+                (Some(base), Some(index)) if base == index => {
+                    [Some((base, RegisterRole::BaseAndIndex { scale })), None]
+                }
+                (base, index) => [
+                    base.map(|name| (name, RegisterRole::Base)),
+                    index.map(|name| (name, RegisterRole::Index { scale })),
+                ],
+            }
+        });
+
+        std::iter::once(FlipSource::Address(address))
+            .chain(registers.iter().flatten().filter_map(|&(name, role)| {
+                Some(FlipSource::Register {
+                    name,
+                    value: context?.get_register(name)?,
+                    role,
+                    fault_address: address,
+                })
+            }))
+            .collect()
+    }
+
+    /// Try to determine whether an address was the result of a flipped bit, either in the address
+    /// itself or in one of the registers of the memory `operand` it was computed from.
     ///
     /// `memory_operation` represents the memory operation that was occurring at the crashing address
     /// (read/write/exec). If left as `Undetermined`, all memory operations are considered allowed.
     /// Otherwise, specify one of the operations that was occurring.
     pub fn try_bit_flips(
         address: u64,
-        source_register: Option<&'static str>,
+        operand: Option<AddressOperand>,
         bit_range: BitRange,
         exception_context: Option<&MinidumpContext>,
         memory_info: &UnifiedMemoryInfoList,
@@ -1516,15 +1553,20 @@ mod bitflip {
     ) -> Vec<PossibleBitFlip> {
         let mut addresses = Vec::new();
         // If the address maps to valid memory, don't do anything else.
-        if let Some(mi) = memory_info.memory_info_at_address(address) {
-            if memory_operation.is_possibly_allowed_for(&mi) {
-                return addresses;
-            }
+        if is_accessible(address, memory_operation, memory_info) {
+            return addresses;
+        }
+
+        // An address in a guard page might not be valid per se but is very unlikely to be this
+        // value by accident, either because of a bug or because of edge cases such as
+        // one-past-the-end pointers.
+        if is_likely_guard_page(address, memory_info) {
+            return addresses;
         }
 
         // The address does not map to accessible memory. Measure how far it is from the nearest
-        // allocation: a fault landing right next to one is more likely an off-by-one than a bit
-        // flip (see `BitFlipDetails::confidence`).
+        // allocation: a fault landing within a few access-widths of one is more likely an
+        // off-by-one than a bit flip (see `BitFlipDetails::confidence`).
         let distance_to_closest_mapping =
             distance_to_closest_mapping(address, memory_operation, memory_info);
 
@@ -1534,31 +1576,45 @@ mod bitflip {
             _ => (),
         }
 
-        let create_possible_address = |new_address: u64| {
-            let mut ret = PossibleBitFlip::new(new_address, source_register);
-            ret.calculate_heuristics(
-                address,
-                bit_range == BitRange::Amd64NonCanonical,
-                exception_context,
-            );
-            ret
-        };
-
-        for i in bit_range.range() {
-            let possible_address = address ^ (1 << i);
-            // If the possible address is NULL, we assume that this was the originally intended address
-            // and some logic error has occurred (e.g. a NULL check went the wrong way).
-            if possible_address == 0 {
-                addresses.push(create_possible_address(possible_address));
+        for source in flip_sources(address, operand, exception_context) {
+            // A valid pointer is unlikely to be the one with a flipped bit.
+            if source.is_pointer() && is_accessible(source.value(), memory_operation, memory_info) {
+                continue;
             }
-            if let Some(mi) = memory_info.memory_info_at_address(possible_address) {
-                if memory_operation.is_possibly_allowed_for(&mi) {
-                    addresses.push(create_possible_address(possible_address))
+
+            let heuristics = BitFlipHeuristics::new(source)
+                .non_canonical(bit_range == BitRange::Amd64NonCanonical)
+                .context(exception_context)
+                .distance_to_closest_mapping(distance_to_closest_mapping)
+                .memory_access_size(memory_access_size);
+
+            for i in bit_range.range() {
+                // If the corrected pointer is NULL, we assume that this was the originally
+                // intended value and some logic error has occurred (e.g. a NULL check went the
+                // wrong way).
+                if !source.is_null_dereference(i)
+                    && !memory_info
+                        .memory_info_at_address(source.corrected_address(i))
+                        .is_some_and(|mi| could_have_accessed(memory_operation, &mi))
+                {
+                    continue;
+                }
+
+                let bit_flip = PossibleBitFlip::from_heuristics(&heuristics, i);
+                if bit_flip.is_plausible() {
+                    addresses.push(bit_flip);
                 }
             }
         }
 
         addresses
+    }
+
+    /// Whether the operation is plausible memory access-wise.
+    fn could_have_accessed(operation: MemoryOperation, memory_info: &UnifiedMemoryInfo) -> bool {
+        operation
+            .allowed_for(memory_info)
+            .unwrap_or_else(|| memory_info.is_accessible())
     }
 
     /// Return the distance from `address` to the nearest accessible (allocated) memory region, in
@@ -1570,7 +1626,7 @@ mod bitflip {
     ) -> Option<u64> {
         memory_info
             .by_addr()
-            .filter(|r| operation.is_possibly_allowed_for(r))
+            .filter(|r| could_have_accessed(operation, r))
             .filter_map(|region| {
                 let range = region.memory_range()?;
                 // `memory_range` has an inclusive end.

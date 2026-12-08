@@ -125,6 +125,12 @@ anyway.
     // fault.
     "address": <hexstring>,
 
+    // Whether the crash address falls within a guard page.
+    //
+    // This would typically indicate a stack overflow or a buffer overrun.
+    // The field should only be present if true.
+    "fault_in_guard_page": <bool>,
+
     // In certain circumstances, the previous `address` member may report a sub-optimal value
     // for debugging purposes. If instruction analysis is able to successfully determine a
     // more helpful value, it will be reported here.
@@ -165,12 +171,14 @@ anyway.
     /// wanted to access, but which were changed by a bit-flip.
     "possible_bit_flips": [
       {
+        /// The address the instruction would have accessed without the bit-flip.
         "address": <hexstring>,
         /// Flags related to the calculation of confidence in a bit-flip.
         "details": {
            /// Whether the original address was non-canonical.
            "was_non_canonical": <bool>,
-           /// Whether the bit-flipped address is null.
+           /// The corrected value (either the access pointer or the base value
+           /// it was computed from) is null.
            "is_null": <bool>,
            /// Whether the original address was fairly low.
            /// This is only set if `is_null` is true, and may indicate that a
@@ -182,13 +190,20 @@ anyway.
            /// How many registers containing values near the bit-flip-corrected address.
            /// This is only set for corrected addresses which are sufficiently
            /// high to avoid false positives with (likely) low values.
-           "nearby_registers": <u32>
+           "nearby_registers": <u32>,
+           /// The size of the faulting memory access, if known.
+           "memory_access_size": <u8|null>,
+           /// The distance in bytes to the nearest accessible memory region,
+           /// if known.
+           "distance_to_closest_mapping": <u64|null>
         },
         /// The calculated confidence value in the bit-flip-corrected address.
         "confidence": <f32>,
-        /// The source register from which the address was retrieved, or `null` if there was no
+        /// The register holding the flipped bit, or `null` if there was no
         /// source register (e.g. the address was the crashing address).
-        "source_register": <string>
+        "source_register": <string>,
+        /// The corrected value of `source_register`. Only present if it differs from `address`.
+        "corrected_value": <hexstring>
       }
     ],
     
@@ -209,6 +224,32 @@ anyway.
     // A message describing a tripped assertion (which presumably caused the crash).
     "assertion": <string>,
   }, // crash_info
+
+
+
+
+  // Crashpad-specific metadata and annotations, if present in the minidump.
+  "crashpad_info": {
+    "version": <u32>,
+    "report_id": <string>,
+    "client_id": <string>,
+    "simple_annotations": {
+      <string>: <string>
+    },
+    "module_list": [
+      {
+        "minidump_module_list_index": <u32>,
+        "version": <u32>,
+        "list_annotations": [<string>],
+        "simple_annotations": {
+          <string>: <string>
+        },
+        "annotation_objects": {
+          <string>: <string>
+        }
+      }
+    ]
+  }, // crashpad_info
 
 
 

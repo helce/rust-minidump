@@ -5,7 +5,7 @@
 
 use std::borrow::{Borrow, Cow};
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
 use std::io::prelude::*;
 use std::time::SystemTime;
@@ -74,6 +74,10 @@ impl std::fmt::Display for Address {
 }
 
 pub type AddressOffset = Address;
+
+/// The value of a register, which looks like an address but may be
+/// something else.
+pub type RegisterValue = Address;
 
 #[derive(Debug, Clone, Default)]
 pub struct LinuxStandardBase {
@@ -210,6 +214,10 @@ pub struct ExceptionInfo {
     /// that caused the fault. For code errors, this will be the address of the
     /// instruction that caused the fault.
     pub address: Address,
+    //  Whether the crash address falls within a guard page.
+    //
+    //  This would typically indicate a stack overflow or a buffer overrun.
+    pub fault_in_guard_page: bool,
     /// In certain circumstances, the previous `address` member may report a sub-optimal value
     /// for debugging purposes. If instruction analysis is able to successfully determine a
     /// more helpful value, it will be reported here.
@@ -250,7 +258,8 @@ pub enum AdjustedAddress {
 pub struct BitFlipDetails {
     /// The bit flip caused a non-canonical address access.
     pub was_non_canonical: bool,
-    /// The corrected address is null.
+    /// The corrected value (either the access pointer or the base value it was computed from)
+    /// is null.
     pub is_null: bool,
     /// The original address was fairly low.
     ///
@@ -267,6 +276,10 @@ pub struct BitFlipDetails {
     ///
     /// This may indicate that a bit flip _didn't_ occur, and instead there was a UAF.
     pub poison_registers: bool,
+    /// The size of the faulting memory access, if known.
+    pub memory_access_size: Option<u8>,
+    /// The distance to the nearest accessible memory region, if known.
+    pub distance_to_closest_mapping: Option<u64>,
 }
 
 mod confidence {
@@ -299,6 +312,25 @@ mod confidence {
     // Detractors
     pub const POISON: f32 = MEDIUM;
     pub const ORIGINAL_LOW: f32 = MEDIUM;
+
+    /// Number of elements (= "size of memory access") after which we don't consider the access
+    /// a likely off-by-one.
+    const OFF_BY_ONE_ELEMENTS: f32 = 64.0;
+
+    /// A multiplicative detractor reflecting how likely the crash is an off-by-one rather than a
+    /// bit flip, based off the distance to the nearest mapping and the size of the access itself.
+    pub fn off_by_one(distance: u64, access_size: u64) -> f32 {
+        let elements = distance as f32 / access_size as f32;
+        // Within one element of a mapping: we're confident it's an off-by-one.
+        if elements <= 1.0 {
+            0.0
+        } else if elements >= OFF_BY_ONE_ELEMENTS {
+            1.0
+        } else {
+            // sqrt() because most overruns are very near the mapping.
+            ((elements - 1.0) / (OFF_BY_ONE_ELEMENTS - 1.0)).sqrt()
+        }
+    }
 }
 
 impl BitFlipDetails {
@@ -330,6 +362,12 @@ impl BitFlipDetails {
         if self.poison_registers {
             ret *= POISON;
         }
+
+        if let (Some(distance), Some(access_size)) =
+            (self.distance_to_closest_mapping, self.memory_access_size)
+        {
+            ret *= off_by_one(distance, access_size as u64);
+        }
         ret
     }
 }
@@ -338,8 +376,11 @@ impl BitFlipDetails {
 pub struct PossibleBitFlip {
     /// The un-bit-flipped (potentially correct) address.
     pub address: Address,
-    /// The register which held the bit-flipped address, if from a register at all.
+    /// The register holding the flipped bit, if from a register at all.
     pub source_register: Option<&'static str>,
+    /// The un-bit-flipped value of `source_register`, if it differs from `address`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub corrected_value: Option<RegisterValue>,
     /// Heuristics related to the determination of the bit flip.
     pub details: BitFlipDetails,
     /// A confidence level for the bit flip, derived from the details.
@@ -353,29 +394,168 @@ const NEARBY_REGISTER_DISTANCE: u64 = 1 << 12;
 /// The cutoff for addresses considered "low".
 const LOW_ADDRESS_CUTOFF: u64 = NEARBY_REGISTER_DISTANCE * 2;
 
-impl PossibleBitFlip {
-    pub fn new(address: u64, source_register: Option<&'static str>) -> Self {
-        PossibleBitFlip {
-            address: address.into(),
-            source_register,
-            details: Default::default(),
-            confidence: None,
+/// The confidence score under which we should just disregard the
+/// address as a potential bitflip.
+const LOW_CONFIDENCE_CUTOFF: f32 = 0.05;
+
+/// The value that might have caused the crash due to a bit flip.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum FlipSource {
+    /// A raw address, e.g. the fault address.
+    Address(u64),
+    /// A register operand of the faulting instruction.
+    Register {
+        name: &'static str,
+        value: u64,
+        role: RegisterRole,
+        /// The faulting address computed from the operand.
+        fault_address: u64,
+    },
+}
+
+/// The role of a register in a `[base + index * scale + disp]` memory operation.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum RegisterRole {
+    /// The register is the base.
+    Base,
+    /// The register is the index, multiplied by `scale`.
+    Index { scale: u8 },
+    /// The register is both the base and the index, e.g. `[rax + rax * 2]`.
+    BaseAndIndex { scale: u8 },
+}
+
+impl FlipSource {
+    pub(crate) fn value(&self) -> u64 {
+        match *self {
+            Self::Address(value) | Self::Register { value, .. } => value,
         }
     }
 
-    pub fn calculate_heuristics(
-        &mut self,
-        original_address: u64,
-        was_non_canonical: bool,
-        context: Option<&MinidumpContext>,
-    ) {
-        self.details.is_null = self.address.0 == 0;
-        self.details.was_low = self.details.is_null && original_address <= LOW_ADDRESS_CUTOFF;
-        self.details.was_non_canonical = was_non_canonical;
+    pub(crate) fn register(&self) -> Option<&'static str> {
+        match *self {
+            Self::Address(_) => None,
+            Self::Register { name, .. } => Some(name),
+        }
+    }
 
-        self.details.nearby_registers = 0;
-        self.details.poison_registers = false;
-        if let Some(context) = context {
+    /// How much the faulting address changes per unit of the value.
+    fn coeff(&self) -> u64 {
+        match *self {
+            // (b+x) + scale*idx + disp = addr + 1*x
+            Self::Address(_)
+            | Self::Register {
+                role: RegisterRole::Base,
+                ..
+            } => 1,
+            // b + scale*(idx+x) + disp = addr + scale*x
+            Self::Register {
+                role: RegisterRole::Index { scale },
+                ..
+            } => scale as u64,
+            // (b+x) + scale*(idx+x) + disp = addr + (1+scale)*x
+            Self::Register {
+                role: RegisterRole::BaseAndIndex { scale },
+                ..
+            } => 1 + scale as u64,
+        }
+    }
+
+    /// Whether the value is used as a pointer.
+    pub(crate) fn is_pointer(&self) -> bool {
+        !matches!(
+            self,
+            Self::Register {
+                role: RegisterRole::Index { .. },
+                ..
+            }
+        )
+    }
+
+    pub(crate) fn corrected_value(&self, bit: u32) -> u64 {
+        self.value() ^ (1 << bit)
+    }
+
+    /// Whether flipping `bit` turns the access into a NULL pointer dereference: the value is a
+    /// pointer which becomes NULL.
+    pub(crate) fn is_null_dereference(&self, bit: u32) -> bool {
+        self.is_pointer() && self.corrected_value(bit) == 0
+    }
+
+    fn fault_address(&self) -> u64 {
+        match *self {
+            Self::Address(fault_address) | Self::Register { fault_address, .. } => fault_address,
+        }
+    }
+
+    /// The faulting address recomputed with `bit` of the value flipped.
+    pub(crate) fn corrected_address(&self, bit: u32) -> u64 {
+        let delta = self.corrected_value(bit).wrapping_sub(self.value());
+        self.fault_address()
+            .wrapping_add(self.coeff().wrapping_mul(delta))
+    }
+}
+
+/// Inputs to the bit-flip heuristics.
+#[derive(Debug, Clone)]
+pub(crate) struct BitFlipHeuristics<'a> {
+    source: FlipSource,
+    was_non_canonical: bool,
+    context: Option<&'a MinidumpContext>,
+    distance_to_closest_mapping: Option<u64>,
+    memory_access_size: Option<u8>,
+}
+
+impl<'a> BitFlipHeuristics<'a> {
+    /// Start from the (original, un-corrected) value in which a bit may have flipped. All other
+    /// signals default to "unknown".
+    pub fn new(source: FlipSource) -> Self {
+        Self {
+            source,
+            was_non_canonical: false,
+            context: None,
+            distance_to_closest_mapping: None,
+            memory_access_size: None,
+        }
+    }
+
+    /// The bit flip would have caused a non-canonical address access.
+    pub fn non_canonical(mut self, was_non_canonical: bool) -> Self {
+        self.was_non_canonical = was_non_canonical;
+        self
+    }
+
+    /// The crash minidump context
+    pub fn context(mut self, context: Option<&'a MinidumpContext>) -> Self {
+        self.context = context;
+        self
+    }
+
+    /// The distance from the faulting address to the nearest accessible memory region.
+    pub fn distance_to_closest_mapping(mut self, distance: Option<u64>) -> Self {
+        self.distance_to_closest_mapping = distance;
+        self
+    }
+
+    /// The size of the faulting memory access.
+    pub fn memory_access_size(mut self, size: Option<u8>) -> Self {
+        self.memory_access_size = size;
+        self
+    }
+
+    /// Evaluate the heuristics for the candidate obtained by flipping `bit` of the source,
+    /// producing the [`BitFlipDetails`] from which a confidence is derived.
+    fn evaluate(&self, bit: u32) -> BitFlipDetails {
+        let candidate_address = self.source.corrected_address(bit);
+        let mut details = BitFlipDetails {
+            is_null: self.source.is_null_dereference(bit),
+            was_non_canonical: self.was_non_canonical,
+            memory_access_size: self.memory_access_size,
+            distance_to_closest_mapping: self.distance_to_closest_mapping,
+            ..Default::default()
+        };
+        details.was_low = details.is_null && self.source.value() <= LOW_ADDRESS_CUTOFF;
+
+        if let Some(context) = self.context {
             let register_size = context.register_size();
 
             let is_repeated = match register_size {
@@ -390,16 +570,16 @@ impl PossibleBitFlip {
 
             // Don't calculate nearby registers for low addresses, there will be a high false
             // positive rate.
-            let should_calculate_nearby_registers = self.address.0 > LOW_ADDRESS_CUTOFF;
+            let should_calculate_nearby_registers = candidate_address > LOW_ADDRESS_CUTOFF;
 
             for (_, addr) in context.valid_registers() {
                 if should_calculate_nearby_registers
-                    && self.address.0.abs_diff(addr) <= NEARBY_REGISTER_DISTANCE
+                    && candidate_address.abs_diff(addr) <= NEARBY_REGISTER_DISTANCE
                 {
-                    self.details.nearby_registers += 1;
+                    details.nearby_registers += 1;
                 }
 
-                if !self.details.poison_registers && is_repeated(addr) {
+                if !details.poison_registers && is_repeated(addr) {
                     // Poison patterns from
                     // https://searchfox.org/mozilla-central/rev/3002762e41363de8ee9ca80196d55e79651bcb6b/js/src/util/Poison.h#52
                     //
@@ -409,7 +589,7 @@ impl PossibleBitFlip {
                     match (addr & 0xff) as u8 {
                         0x2b | 0x2d | 0x2f | 0x49 | 0x4b | 0x4d | 0x4f | 0x6b | 0x8b | 0x9b
                         | 0x9f | 0xa5 | 0xbb | 0xcc | 0xcd | 0xce | 0xdb | 0xe5 => {
-                            self.details.poison_registers = true;
+                            details.poison_registers = true;
                         }
                         _ => (),
                     }
@@ -417,7 +597,31 @@ impl PossibleBitFlip {
             }
         }
 
-        self.confidence = Some(self.details.confidence());
+        details
+    }
+}
+
+impl PossibleBitFlip {
+    /// Analyze the candidate obtained by flipping `bit` of the heuristics' source.
+    pub(crate) fn from_heuristics(heuristics: &BitFlipHeuristics<'_>, bit: u32) -> Self {
+        let source = &heuristics.source;
+        let address = source.corrected_address(bit);
+        let corrected_value = Some(source.corrected_value(bit)).filter(|&v| v != address);
+        let details = heuristics.evaluate(bit);
+        let confidence = Some(details.confidence());
+        PossibleBitFlip {
+            address: address.into(),
+            source_register: source.register(),
+            corrected_value: corrected_value.map(Address),
+            details,
+            confidence,
+        }
+    }
+
+    /// Whether the confidence clears the threshold below which a candidate should be disregarded
+    /// as a potential bit flip.
+    pub fn is_plausible(&self) -> bool {
+        self.confidence.is_some_and(|c| c >= LOW_CONFIDENCE_CUTOFF)
     }
 }
 
@@ -490,6 +694,7 @@ pub struct ProcessState {
     pub linux_proc_limits: Option<LinuxProcLimits>,
     pub mac_crash_info: Option<Vec<RawMacCrashInfo>>,
     pub mac_boot_args: Option<MinidumpMacBootargs>,
+    pub crashpad_info: Option<CrashpadInfo>,
     /// The modules that were loaded into the process represented by the
     /// `ProcessState`.
     pub modules: MinidumpModuleList,
@@ -503,6 +708,66 @@ pub struct ProcessState {
     pub symbol_stats: HashMap<String, SymbolStats>,
     pub linux_memory_map_count: Option<usize>,
     pub soft_errors: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct CrashpadInfo {
+    pub version: u32,
+    pub report_id: String,
+    pub client_id: String,
+    pub simple_annotations: BTreeMap<String, String>,
+    pub module_list: Vec<CrashpadModuleInfo>,
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct CrashpadModuleInfo {
+    pub minidump_module_list_index: usize,
+    pub version: u32,
+    pub list_annotations: Vec<String>,
+    pub simple_annotations: BTreeMap<String, String>,
+    pub annotation_objects: BTreeMap<String, String>,
+}
+
+impl From<MinidumpCrashpadInfo> for CrashpadInfo {
+    fn from(info: MinidumpCrashpadInfo) -> Self {
+        Self {
+            version: info.raw.version,
+            report_id: info.raw.report_id.to_string(),
+            client_id: info.raw.client_id.to_string(),
+            simple_annotations: info.simple_annotations,
+            module_list: info
+                .module_list
+                .into_iter()
+                .map(CrashpadModuleInfo::from)
+                .collect(),
+        }
+    }
+}
+
+impl From<MinidumpModuleCrashpadInfo> for CrashpadModuleInfo {
+    fn from(info: MinidumpModuleCrashpadInfo) -> Self {
+        Self {
+            minidump_module_list_index: info.module_index,
+            version: info.raw.version,
+            list_annotations: info.list_annotations,
+            simple_annotations: info.simple_annotations,
+            annotation_objects: info
+                .annotation_objects
+                .into_iter()
+                .map(|(name, value)| (name, crashpad_annotation_value(value)))
+                .collect(),
+        }
+    }
+}
+
+fn crashpad_annotation_value(annotation: MinidumpAnnotation) -> String {
+    match annotation {
+        MinidumpAnnotation::Invalid => "<invalid>".to_owned(),
+        MinidumpAnnotation::String(value) => value,
+        MinidumpAnnotation::UserDefined(_) => "<user defined>".to_owned(),
+        MinidumpAnnotation::Unsupported(_) => "<unsupported>".to_owned(),
+        _ => "<unsupported>".to_owned(),
+    }
 }
 
 fn json_registers(ctx: &MinidumpContext) -> serde_json::Value {
@@ -599,6 +864,10 @@ impl ProcessState {
                 writeln!(f, "Crash address: {}", crash_info.address)?;
             }
 
+            if crash_info.fault_in_guard_page {
+                writeln!(f, "    This address falls in a likely guard page.")?;
+            }
+
             if let Some(ref crashing_instruction_str) = crash_info.instruction_str {
                 writeln!(f, "Crashing instruction: `{crashing_instruction_str}`")?;
             }
@@ -659,14 +928,15 @@ impl ProcessState {
                         .then_with(|| bf_a.address.cmp(&bf_b.address))
                 });
                 for (idx, (confidence, b)) in bit_flips_with_confidence.iter().enumerate() {
+                    let register = match (b.source_register, b.corrected_value) {
+                        (None, _) => Default::default(),
+                        (Some(name), None) => format!("{name}="),
+                        (Some(name), Some(value)) => format!("{name}={value} -> "),
+                    };
                     writeln!(
                         f,
                         "  {idx}. Valid address: {register}{addr} ({confidence:.3})",
                         addr = b.address,
-                        register = match b.source_register {
-                            None => Default::default(),
-                            Some(name) => format!("{name}="),
-                        }
                     )?;
                 }
             }
@@ -996,6 +1266,8 @@ Unknown streams encountered:
             })),
             // optional
             "mac_boot_args": self.mac_boot_args.as_ref().map(|info| info.bootargs.as_ref()),
+            // optional
+            "crashpad_info": self.crashpad_info,
 
             // optional
             "linux_memory_map_count": self.linux_memory_map_count,
@@ -1128,6 +1400,15 @@ Unknown streams encountered:
             })).collect::<Vec<_>>()),
         });
 
+        // Only add the `fault_in_guard_page` field when it is affirmative.
+        if self
+            .exception_info
+            .as_ref()
+            .is_some_and(|info| info.fault_in_guard_page)
+        {
+            output["crash_info"]["fault_in_guard_page"] = true.into();
+        }
+
         if let Some(requesting_thread) = self.requesting_thread {
             // Copy the crashing thread into a top-level "crashing_thread" field and:
             // * Add a "threads_index" field to indicate which thread it was
@@ -1174,5 +1455,34 @@ Unknown streams encountered:
         SERIALIZATION_CONTEXT.with(|ctx| {
             ctx.borrow_mut().pointer_width = Some(self.system_info.cpu.pointer_width());
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::confidence::off_by_one;
+
+    #[test]
+    fn off_by_one_factor() {
+        // Within one element of a mapping: definitely an off-by-one, zero confidence.
+        assert_eq!(off_by_one(0, 8), 0.0);
+        assert_eq!(off_by_one(8, 8), 0.0);
+
+        // At or beyond the element window (64 elements): too far to be a plausible off-by-one.
+        assert_eq!(off_by_one(64 * 8, 8), 1.0);
+        assert_eq!(off_by_one(100 * 8, 8), 1.0);
+
+        // The window is measured in elements, not bytes: the same 64-byte distance is an
+        // off-by-one for an 8-byte access (8 elements) but not for a 1-byte access (64 elements).
+        assert_eq!(off_by_one(64, 1), 1.0);
+        assert!(off_by_one(64, 8) < 1.0);
+
+        // In between, the factor ramps up following a square-root curve, so it recovers quickly.
+        let mid = off_by_one(80, 8); // 10 elements
+        assert!(mid > 0.0 && mid < 1.0);
+        let expected = ((80.0_f32 / 8.0 - 1.0) / (64.0 - 1.0)).sqrt();
+        assert!((mid - expected).abs() < 1e-6);
+        // Square-root (concave) means the factor is larger than the equivalent linear ramp.
+        assert!(mid > (80.0 / 8.0 - 1.0) / (64.0 - 1.0));
     }
 }
